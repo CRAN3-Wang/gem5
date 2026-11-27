@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <optional>
 #include <vector>
 namespace gem5::prefetch {
 class T2Mean {
@@ -47,6 +48,17 @@ inline unsigned t2Distance(uint64_t latency, uint64_t period, uint64_t margin,
     uint64_t d = numerator/period + (numerator%period != 0);
     return unsigned(std::max<uint64_t>(1, std::min<uint64_t>(maximum, d)));
 }
+inline bool t2ProvisionalLine(int64_t stride, unsigned samples,
+                              uint64_t lineSize) {
+    // Require evidence of a stride across cache lines before extrapolating
+    // during observation. The caller issues at most the next stride step.
+    if (!lineSize || !stride)
+        return false;
+    const uint64_t magnitude = stride < 0 ? uint64_t(-(stride + 1)) + 1
+                                          : uint64_t(stride);
+    const uint64_t steps = lineSize / magnitude + (lineSize % magnitude != 0);
+    return samples >= steps;
+}
 struct T2DeltaRun {
     enum State { Unknown, Observation, Strided, NonStrided };
     State state = Observation;
@@ -68,42 +80,119 @@ struct T2DeltaRun {
     }
 };
 class T2Loop {
-    const unsigned capacity, minSegment;
-    std::vector<uint64_t> nonLoops;
+    struct Edge {
+        uint64_t pc, target;
+        bool operator==(const Edge &other) const {
+            return pc == other.pc && target == other.target;
+        }
+    };
+    struct NonLoop {
+        Edge edge;
+        bool filtered;
+    };
+
+    const unsigned capacity;
+    std::vector<NonLoop> nonLoops;
+    std::optional<Edge> candidate, lastBackward;
+    uint64_t candidateTick = 0, lastBackwardTick = 0;
     T2Mean average;
+
+    auto lookup(const Edge &edge) {
+        return std::find_if(nonLoops.begin(), nonLoops.end(),
+            [&](const NonLoop &entry) { return entry.edge == edge; });
+    }
+
+    void recordIsolated(const Edge &edge) {
+        auto entry = lookup(edge);
+        if (entry != nonLoops.end()) {
+            entry->filtered = true;
+        } else if (capacity) {
+            if (nonLoops.size() == capacity)
+                nonLoops.erase(nonLoops.begin());
+            nonLoops.push_back({edge, false});
+        }
+    }
+
+    bool confirm(const Edge &edge, uint64_t previous, uint64_t tick) {
+        if (valid && edge.target >= target && edge.pc <= pc)
+            ++nestedSwitches;
+        auto entry = lookup(edge);
+        if (entry != nonLoops.end()) {
+            if (entry->filtered)
+                ++unfilteredBranches;
+            nonLoops.erase(entry);
+        }
+        valid = true;
+        pc = edge.pc;
+        target = edge.target;
+        ++generation;
+        prevIterCycle = tick;
+        average.clear();
+        if (tick > previous)
+            average.add(tick - previous);
+        candidate.reset();
+        return true;
+    }
+
   public:
-    bool valid = false, seen = false;
-    uint64_t pc = 0, target = 0, count = 0, generation = 0, prevIterCycle = 0;
-    explicit T2Loop(unsigned n, unsigned segment, unsigned window)
-        : capacity(n), minSegment(segment), average(window) {}
+    bool valid = false;
+    uint64_t pc = 0, target = 0, generation = 0, prevIterCycle = 0;
+    uint64_t backwardBranches = 0, filteredBranches = 0;
+    uint64_t nestedBranches = 0, nestedSwitches = 0, unfilteredBranches = 0;
+
+    explicit T2Loop(unsigned entries, unsigned window)
+        : capacity(entries), average(window) {}
+
     uint64_t loopPeriod() const { return average.value(); }
-    bool recognized() const { return valid && seen; }
-    bool branch(uint64_t incoming, uint64_t destination, bool taken, uint64_t tick) {
-        if (!taken || destination >= incoming ||
-            std::find(nonLoops.begin(), nonLoops.end(), incoming) != nonLoops.end()) return false;
-        if (valid && incoming == pc) {
-            if (count != UINT64_MAX) ++count;
-            seen = true;
-            if (prevIterCycle && tick > prevIterCycle) average.add(tick-prevIterCycle);
+    bool recognized() const { return valid; }
+
+    bool branch(uint64_t incoming, uint64_t destination, bool taken,
+                uint64_t tick) {
+        if (!taken) {
+            if (!valid || incoming != pc)
+                return false;
+            // A conditional latch falling through ends this dynamic loop.
+            valid = false;
+            ++generation;
+            average.clear();
+            candidate.reset();
+            lastBackward.reset();
+            return true;
+        }
+        if (destination >= incoming)
+            return false;
+        const Edge edge{incoming, destination};
+        const bool repeated = lastBackward && *lastBackward == edge;
+        const auto previousTick = lastBackwardTick;
+        lastBackward = edge;
+        lastBackwardTick = tick;
+        ++backwardBranches;
+
+        if (valid && edge == Edge{pc, target}) {
+            if (candidate)
+                recordIsolated(*candidate);
+            candidate.reset();
+            if (tick > prevIterCycle)
+                average.add(tick - prevIterCycle);
             prevIterCycle = tick;
             return false;
         }
-        bool outsidePC = !(incoming > target && incoming < pc);
-        bool outsideTarget = !(destination > target && destination < pc);
-        bool nested = valid && destination >= target && incoming <= pc;
-        bool widerOverlap = valid && destination < pc && incoming > target &&
-            destination < target && incoming > pc;
-        if (!valid || (outsidePC && outsideTarget) ||
-            (!seen && (nested || widerOverlap))) {
-            // Save outgoing values before the Figure 3 switch resets CNT.
-            if (valid && count > minSegment && capacity) {
-                if (nonLoops.size() == capacity) nonLoops.erase(nonLoops.begin());
-                nonLoops.push_back(pc);
-            }
-            valid = true; seen = false; pc = incoming; target = destination;
-            count = 0; ++generation; prevIterCycle = tick; average.clear();
-            return true;
+
+        auto entry = lookup(edge);
+        if (entry != nonLoops.end() && entry->filtered) {
+            // Observe raw recurrence even when the marker skips this edge.
+            if (repeated)
+                return confirm(edge, previousTick, tick);
+            ++filteredBranches;
+            return false;
         }
+
+        if (valid && destination >= target && incoming <= pc)
+            ++nestedBranches;
+        if (candidate && *candidate == edge)
+            return confirm(edge, candidateTick, tick);
+        candidate = edge;
+        candidateTick = tick;
         return false;
     }
 };

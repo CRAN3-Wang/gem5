@@ -825,7 +825,8 @@ Commit::commit()
             // number as the youngest instruction in the ROB.
             youngestSeqNum[tid] = squashed_inst;
 
-            if (auto *observer = static_cast<const BaseO3CPUParams &>(cpu->params()).p1_controller) {
+            if (auto *observer = static_cast<const BaseO3CPUParams &>(cpu->params()).p1_controller;
+                observer && !(fromIEW->mispredictInst[tid] && observer->retainRetiredOnBranchSquash())) {
                 prefetch::RetiredOperation reset;
                 reset.reset = true;
                 observer->retiredOperation(reset);

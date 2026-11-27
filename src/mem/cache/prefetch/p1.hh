@@ -46,7 +46,8 @@ class P1Prefetcher : public TPCComponent {
     EventFunctionWrapper wake;
     struct Stats : statistics::Group {
         statistics::Scalar samples, trained, mismatches, returns, overflow,
-            canceled, unsupported, predictions, demandValues, residentValues, deferredValues, pendingValues;
+            canceled, unsupported, predictions, demandValues, residentValues, deferredValues, pendingValues,
+            resets, dependentLoads, dependentWithCapability, unrepresentableDelta, streamCancellations;
         Stats(statistics::Group *);
     } p1Stats;
     bool active(const PointerStream &) const;
@@ -64,6 +65,7 @@ class P1Prefetcher : public TPCComponent {
     bool canHandle(const AccessEvent &) const override;
     void onPredict(const AccessEvent &, const SubmissionContext &) override {}
     void onRetiredOperation(const RetiredOperation &, const SubmissionContext *) override;
+    void onCPUSquash(InstSeqNum) override;
     void onPointerStream(const PointerStream &,
                          std::optional<uint64_t> = std::nullopt) override;
     void onProducerRead(const ProducerRead &) override;

@@ -35,30 +35,49 @@ int main() {
     assert(mean.add(10) && mean.add(20) && mean.value()==15);
     assert(mean.add(40) && mean.value()==30);
     mean.clear(); assert(mean.value()==0);
-    T2Loop loop(16,16,16);
-    assert(loop.branch(200,100,true,10) && !loop.recognized());
-    assert(!loop.branch(200,100,true,30) && loop.recognized());
-    assert(loop.count==1 && loop.loopPeriod()==20);
-    assert(!loop.branch(150,120,true,40)); // interspersed branch inside interval
-    assert(loop.pc==200 && loop.count==1);
-    assert(!loop.branch(200,100,false,50)); // final not-taken is not a new edge
-    assert(!loop.branch(200,100,true,60) && loop.loopPeriod()==25);
-    assert(loop.branch(400,300,true,80) && loop.generation==2 && loop.count==0);
-    assert(!loop.recognized() && loop.loopPeriod()==0);
-    T2Loop overlapping(16,16,16);
-    assert(overlapping.branch(0x1887,0x12ed,true,10));
-    assert(overlapping.branch(0x1819,0x16c1,true,20));
-    assert(!overlapping.branch(0x18ce,0x174d,true,30));
-    assert(!overlapping.branch(0x1819,0x16c1,true,40));
-    assert(overlapping.recognized());
-    T2Loop bounded(1,0,2);
-    assert(bounded.branch(1000,900,true,10));
-    assert(!bounded.branch(1000,900,true,20));
-    assert(bounded.branch(2000,1900,true,30));
-    assert(!bounded.branch(1000,900,true,40) && bounded.pc==2000);
-    assert(!bounded.branch(2000,1900,true,50));
-    assert(bounded.branch(3000,2900,true,60));
-    assert(bounded.branch(1000,900,true,70)); // FIFO replaced the old filter entry.
+    T2Loop loop(16, 16);
+    assert(!loop.branch(200, 100, true, 10) && !loop.recognized());
+    assert(loop.branch(200, 100, true, 30) && loop.recognized());
+    assert(loop.generation == 1 && loop.loopPeriod() == 20);
+    assert(!loop.branch(150, 120, true, 40));
+    assert(!loop.branch(250, 252, false, 50));
+    assert(!loop.branch(200, 100, true, 60) && loop.loopPeriod() == 25);
+    assert(!loop.branch(150, 120, true, 70));
+    assert(!loop.branch(200, 100, true, 80));
+    assert(!loop.branch(150, 120, true, 90) && loop.filteredBranches == 1);
+    assert(loop.branch(150, 120, true, 94));
+    assert(loop.generation == 2 && loop.unfilteredBranches == 1);
+    assert(loop.loopPeriod() == 4 && loop.nestedSwitches == 1);
+    assert(!loop.branch(200, 100, true, 100));
+    assert(loop.branch(200, 100, true, 125));
+    assert(loop.generation == 3 && loop.loopPeriod() == 25);
+    assert(!loop.branch(200, 110, true, 130));
+    assert(loop.branch(200, 110, true, 134));
+    assert(loop.target == 110 && loop.loopPeriod() == 4);
+    assert(loop.branch(200, 202, false, 140));
+    assert(!loop.recognized() && loop.loopPeriod() == 0);
+    assert(!loop.branch(200, 110, true, 160));
+    assert(loop.branch(200, 110, true, 163) && loop.loopPeriod() == 3);
+
+    T2Loop bounded(1, 2);
+    assert(!bounded.branch(200, 100, true, 10));
+    assert(bounded.branch(200, 100, true, 20));
+    for (uint64_t tick : {30, 50, 70, 90}) {
+        const auto inner = tick < 70 ? 150 : 160;
+        assert(!bounded.branch(inner, 120, true, tick));
+        assert(!bounded.branch(200, 100, true, tick + 10));
+    }
+    assert(!bounded.branch(150, 120, true, 110));
+    assert(bounded.filteredBranches == 0); // The old entry was evicted.
+    assert(!bounded.branch(160, 120, true, 120));
+    assert(bounded.filteredBranches == 1);
+    assert(bounded.branch(150, 120, true, 130)); // Filtered noise is skipped.
+    assert(!t2ProvisionalLine(4, 15, 64));
+    assert(t2ProvisionalLine(4, 16, 64));
+    assert(!t2ProvisionalLine(-8, 7, 64));
+    assert(t2ProvisionalLine(-8, 8, 64));
+    assert(t2ProvisionalLine(INT64_MIN, 1, 64));
+    assert(!t2ProvisionalLine(0, 16, 64));
     T2Mean boundedMean(16);
     assert(!boundedMean.add(UINT64_MAX));
     std::cout << "T2_ENGINE_PASS\n";

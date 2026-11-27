@@ -10,12 +10,13 @@ namespace prefetch {
 class C1Prefetcher : public TPCComponent {
     friend class StateFixture;
     enum State { Unknown, Monitoring, NonDense, Dense };
-    const bool trace;
+    const bool trace, filterL1Resident;
     const unsigned regionLines;
     C1Tables tables;
     struct Stats : statistics::Group {
         statistics::Scalar rmAllocations, rmEvictions, denseRegions, imAllocations,
-            imFull, trainedDense, trainedNonDense, invalidatedTraining, regionPredictions;
+            imFull, trainedDense, trainedNonDense, invalidatedTraining, regionPredictions,
+            filteredL1Resident;
         Stats(statistics::Group *);
     } c1Stats;
   protected:

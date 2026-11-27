@@ -30,6 +30,7 @@ class TPCController(BasePrefetcher):
     cxx_exports = [PyBindMethod("bindCache"), PyBindMethod("bindInstructionCache")]
     components = VectorParam.TPCComponent([], "One component per enabled source")
     routes = VectorParam.FrameworkQueue([], "L1D, L2, L3 transport queues")
+    retain_retired_on_branch_squash = Param.Bool(False, "Retain retired P1 state on branch misprediction")
     prefetch_on_access = True
     prefetch_on_pf_hit = False
 
@@ -75,6 +76,7 @@ class C1Prefetcher(TPCComponent):
     cxx_header = "mem/cache/prefetch/c1.hh"
     accounting_source = 3
     trace = Param.Bool(False, "Log spatial candidate addresses")
+    filter_l1_resident = Param.Bool(False, "Skip candidates already resident in L1D")
     region_lines = Param.Unsigned(16, "Cache lines per region")
     rm_entries = Param.Unsigned(16, "LRU region monitor entries")
     im_entries = Param.Unsigned(16, "Non-replacing instruction monitor entries")
@@ -95,12 +97,14 @@ class T2Prefetcher(TPCComponent):
     cxx_header = "mem/cache/prefetch/t2.hh"
     accounting_source = 1
     sit_entries = Param.Unsigned(32, "Finite stride identifier table")
+    retain_loop_training = Param.Bool(False, "Retain stride training across loop switches")
     nlpct_entries = Param.Unsigned(16, "Table II capacity; prose instead says 20")
-    min_segment_size = Param.Unsigned(16, "Unspecified Figure 3 filter threshold")
     confirm_deltas = Param.Unsigned(16, "Consecutive equal delta samples")
     reject_changes = Param.Unsigned(4, "Consecutive changing delta samples")
     provisional_deltas = Param.Unsigned(4, "Early observation prefetch threshold")
     timing_window = Param.Unsigned(16, "Arithmetic mean window in samples")
+    period_cap_cycles = Param.Unsigned(0, "Diagnostic loop period cap in cycles; zero disables")
+    target_trace_interval = Param.Unsigned(0, "Sample target updates in logs; zero disables")
     margin_cycles = Param.Unsigned(0, "AMAT margin in component cycles")
     latency_mode = Param.String("service", "service: full L1 read-miss service; demand: legacy residual CPU wait")
     max_distance = Param.Unsigned(64, "Maximum base lookahead iterations")

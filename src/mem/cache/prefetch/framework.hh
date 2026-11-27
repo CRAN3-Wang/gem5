@@ -137,6 +137,7 @@ class TPCController : public Base, public CacheObserver, public InstructionState
     virtual bool allowCandidate(const TPCComponent &, const Candidate &) const { return true; }
   public:
     explicit TPCController(const TPCControllerParams &);
+    bool retainRetiredOnBranchSquash() const;
     void bindCache(int level, BaseCache *);
     void bindInstructionCache(BaseCache *);
     void instructionInvalidated(const InstructionSource &) override;

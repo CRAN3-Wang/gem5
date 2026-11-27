@@ -173,6 +173,9 @@ void TPCController::bindInstructionCache(BaseCache *cache) {
     instructionCache = cache;
     cache->addInstructionObserver(this);
 }
+bool TPCController::retainRetiredOnBranchSquash() const {
+    return static_cast<const TPCControllerParams &>(params()).retain_retired_on_branch_squash;
+}
 void TPCController::instructionInvalidated(const InstructionSource &s) {
     for (auto *component : components) component->onInstructionInvalidated(s);
 }

@@ -19,21 +19,45 @@ T2Prefetcher::Stats::Stats(statistics::Group *p) : statistics::Group(p, "t2"),
     ADD_STAT(pendingFull, statistics::units::Count::get(), "Pending identity capacity skips"),
     ADD_STAT(latencySamples, statistics::units::Count::get(), "Selected timing-estimator samples"),
     ADD_STAT(branches, statistics::units::Count::get(), "Committed branch observations"),
-    ADD_STAT(loopSwitches, statistics::units::Count::get(), "Loop register switches"),
+    ADD_STAT(loopSwitches, statistics::units::Count::get(), "Confirmed loop register switches"),
+    ADD_STAT(loopExits, statistics::units::Count::get(), "Active loop latch fall-throughs"),
     ADD_STAT(arithmeticDrops, statistics::units::Count::get(), "Overflow/address rejections"),
     ADD_STAT(unboundLoads, statistics::units::Count::get(), "Loads before loop recognition"),
     ADD_STAT(serviceSamples, statistics::units::Count::get(), "Full L1 read-miss service samples"),
     ADD_STAT(producerTranslations, statistics::units::Count::get(), "Future pointer translation attempts"),
     ADD_STAT(producerTranslationDrops, statistics::units::Count::get(), "Future pointer reads skipped before translation"),
-    ADD_STAT(producerTranslationFaults, statistics::units::Count::get(), "Failed or stale pointer translations") {}
+    ADD_STAT(producerTranslationFaults, statistics::units::Count::get(), "Failed or stale pointer translations"),
+    ADD_STAT(invalidLoop, statistics::units::Count::get(), "Streams invalidated by loop switches"),
+    ADD_STAT(invalidReplay, statistics::units::Count::get(), "Streams invalidated by replay"),
+    ADD_STAT(invalidInstruction, statistics::units::Count::get(), "Streams invalidated by instruction eviction"),
+    ADD_STAT(invalidOther, statistics::units::Count::get(), "Streams invalidated for other reasons"),
+    ADD_STAT(invalidObserving, statistics::units::Count::get(), "Invalidated streams in observation"),
+    ADD_STAT(invalidStrided, statistics::units::Count::get(), "Invalidated confirmed streams"),
+    ADD_STAT(distanceAtLimit, statistics::units::Count::get(), "Target updates at maximum distance"),
+    ADD_STAT(loopTrainingRestored, statistics::units::Count::get(), "Entries restored on return to same loop"),
+    ADD_STAT(targetUpdates, statistics::units::Count::get(), "Lookahead target updates"),
+    ADD_STAT(distanceOne, statistics::units::Count::get(), "Base lookahead distance one"),
+    ADD_STAT(distanceTwo, statistics::units::Count::get(), "Base lookahead distance two"),
+    ADD_STAT(distanceThreePlus, statistics::units::Count::get(), "Base lookahead distance at least three"),
+    ADD_STAT(distanceSum, statistics::units::Count::get(), "Sum of base lookahead distances"),
+    ADD_STAT(loopPeriodTicksSum, statistics::units::Count::get(), "Sum of uncapped loop period estimates in ticks"),
+    ADD_STAT(latencyTicksSum, statistics::units::Count::get(), "Sum of service latency inputs in ticks"),
+    ADD_STAT(zeroLoopPeriod, statistics::units::Count::get(), "Target updates without a loop period"),
+    ADD_STAT(periodCoversLatencyAndMargin, statistics::units::Count::get(), "Target updates whose period covers latency and margin"),
+    ADD_STAT(periodCapped, statistics::units::Count::get(), "Target updates using the diagnostic period cap"),
+    ADD_STAT(backwardBranches, statistics::units::Count::get(), "Taken backward branches"),
+    ADD_STAT(filteredBranches, statistics::units::Count::get(), "Backward branches filtered by the non-loop table"),
+    ADD_STAT(nestedBranches, statistics::units::Count::get(), "Eligible nested branches"),
+    ADD_STAT(nestedSwitches, statistics::units::Count::get(), "Switches to nested branches"),
+    ADD_STAT(unfilteredBranches, statistics::units::Count::get(), "Filtered edges reconfirmed as loops") {}
 T2Prefetcher::T2Prefetcher(const T2PrefetcherParams &p)
     : TPCComponent(p), system(p.sys), confirm(p.confirm_deltas), reject(p.reject_changes),
       provisional(p.provisional_deltas), maxDistance(p.max_distance),
-      maxPending(p.max_pending), provisionalPerCycle(p.provisional_per_cycle),
+      maxPending(p.max_pending), targetTraceInterval(p.target_trace_interval), provisionalPerCycle(p.provisional_per_cycle),
       provisionalQueueLimit(p.provisional_queue_limit),
-      trace(p.trace), serviceLatency(p.latency_mode=="service"),
-      margin(clockPeriod()*p.margin_cycles),
-      loop(p.nlpct_entries, p.min_segment_size, p.timing_window),
+      trace(p.trace), serviceLatency(p.latency_mode=="service"), retainLoopTraining(p.retain_loop_training),
+      margin(clockPeriod()*p.margin_cycles), periodCap(clockPeriod()*p.period_cap_cycles),
+      loop(p.nlpct_entries, p.timing_window),
       latency(p.timing_window), sit(p.sit_entries),
       catchup([this] { emitOne(); }, name()+".catchup"), t2Stats(this)
 {
@@ -108,6 +132,13 @@ void T2Prefetcher::onRetiredOperation(const RetiredOperation &event, const Submi
 }
 void T2Prefetcher::invalidate(Entry &e, const char *reason) {
     if (!e.valid) return;
+    const std::string why(reason);
+    if (why == "loop_switch") ++t2Stats.invalidLoop;
+    else if (why == "replay") ++t2Stats.invalidReplay;
+    else if (why == "invalidated") ++t2Stats.invalidInstruction;
+    else ++t2Stats.invalidOther;
+    if (e.run.state == T2DeltaRun::Observation) ++t2Stats.invalidObserving;
+    if (e.run.state == T2DeltaRun::Strided) ++t2Stats.invalidStrided;
     cancelPointerStream(pointerStream(e));
     e.valid=false; e.context.reset(); t2Stats.invalidated++;
     // Revoke the handle before notifying consumers. Never touch a new residency.
@@ -142,6 +173,7 @@ void T2Prefetcher::onCPULoad(const CPULoadEvent &event, const SubmissionContext 
     p.pc=event.request->getPC(); p.ras=event.ras; p.rasValid=event.rasValid;
     p.address=event.address; p.width=event.size; p.microPC=event.microPC;
     p.loopGeneration=loop.recognized()?loop.generation:0;
+    p.loopPC=p.loopGeneration ? loop.pc : 0;
     pending.emplace(id,p);
     auto *e=find(p);
     if (!e) return; // Only a classified primary cache miss may allocate the SIT.
@@ -149,10 +181,14 @@ void T2Prefetcher::onCPULoad(const CPULoadEvent &event, const SubmissionContext 
     if (!p.loopGeneration) { e->run.last=p.address; t2Stats.unboundLoads++; return; }
     if (e->loopGeneration!=p.loopGeneration) {
         // Bind observation after the ROB has recognized its loop.
+        bool restore = retainLoopTraining && e->loopPC && e->loopPC == p.loopPC;
         cancelPointerStream(pointerStream(*e));
         e->id = ++nextID; e->pointer = false;
         e->pointerEligible = true;
-        e->loopGeneration=p.loopGeneration; e->run=T2DeltaRun{};
+        e->loopGeneration=p.loopGeneration;
+        if (!restore) e->run=T2DeltaRun{};
+        else ++t2Stats.loopTrainingRestored;
+        e->loopPC = p.loopPC;
         e->run.last=p.address; e->lastPrefValid=false; e->context.reset();
         syncState(*e); return;
     }
@@ -211,6 +247,7 @@ void T2Prefetcher::onTrain(const AccessEvent &event) {
     *slot=Entry{}; slot->valid=true; slot->id=++nextID;
     slot->key=it->second; slot->run.last=it->second.address;
     slot->loopGeneration=it->second.loopGeneration; slot->lastUse=++useSequence;
+    slot->loopPC=it->second.loopPC;
     syncState(*slot); t2Stats.primaryActivations++;
     if (trace) inform("T2_ACTIVATE tick=%llu pc=%#x ras=%#x va=%#x seq=%llu",
         curTick(),slot->key.pc,slot->key.ras,slot->run.last,event.request->getReqInstSeqNum());
@@ -224,7 +261,28 @@ bool T2Prefetcher::canHandle(const AccessEvent &event) const {
 }
 void T2Prefetcher::updateTarget(Entry &e, const CPULoadEvent &event,
                                const SubmissionContext &context) {
-    e.baseDistance=t2Distance(latency.value(),loop.loopPeriod(),margin,maxDistance);
+    Tick period = loop.loopPeriod();
+    if (periodCap && period > periodCap) {
+        period = periodCap;
+        ++t2Stats.periodCapped;
+    }
+    e.baseDistance=t2Distance(latency.value(),period,margin,maxDistance);
+    ++t2Stats.targetUpdates;
+    if (e.baseDistance == 1) ++t2Stats.distanceOne;
+    else if (e.baseDistance == 2) ++t2Stats.distanceTwo;
+    else ++t2Stats.distanceThreePlus;
+    t2Stats.distanceSum += e.baseDistance;
+    t2Stats.loopPeriodTicksSum += loop.loopPeriod();
+    t2Stats.latencyTicksSum += latency.value();
+    if (!period) ++t2Stats.zeroLoopPeriod;
+    else if (latency.value() <= period &&
+             margin <= period - latency.value())
+        ++t2Stats.periodCoversLatencyAndMargin;
+    if (e.baseDistance == maxDistance) ++t2Stats.distanceAtLimit;
+    if (targetTraceInterval && ++targetTraceCount % targetTraceInterval == 0)
+        inform("T2_TARGET_SAMPLE tick=%llu load_pc=%#x loop_pc=%#x loop_target=%#x period=%llu service=%llu margin=%llu distance=%u",
+               curTick(), e.key.pc, loop.pc, loop.target, loop.loopPeriod(),
+               latency.value(), margin, e.baseDistance);
     bool pointer = e.pointerEligible && pointerDistanceMultiplier(pointerStream(e)) == 2;
     if (trace && e.pointer != pointer)
         inform("T2_FEEDBACK seq=%llu pc=%#x ras=%#x stream=%llu pointer=%d base_distance=%u effective_distance=%u tick=%llu",
@@ -232,6 +290,13 @@ void T2Prefetcher::updateTarget(Entry &e, const CPULoadEvent &event,
             e.baseDistance * (pointer ? 2 : 1), curTick());
     e.pointer = pointer;
     unsigned effective=e.baseDistance*(e.pointer?2:1);
+    if (e.run.state == T2DeltaRun::Observation) {
+        if (!t2ProvisionalLine(e.run.delta, e.run.equal, cacheView(1).blockSize())) {
+            e.context.reset();
+            return;
+        }
+        effective = 1;
+    }
     if (trace) inform("T2_TARGET tick=%llu pc=%#x va=%#x latency=%llu period=%llu margin=%llu distance=%u",
         curTick(),e.key.pc,event.address,latency.value(),loop.loopPeriod(),margin,effective);
     e.current=event.address;
@@ -343,10 +408,43 @@ void T2Prefetcher::emitOne() {
 }
 void T2Prefetcher::onCPUBranch(const CPUBranchEvent &e) {
     t2Stats.branches++;
-    if (loop.branch(e.pc,e.target,e.taken,e.tick)) {
-        t2Stats.loopSwitches++;
-        if (trace) inform("T2_LOOP pc=%#x target=%#x tick=%llu", e.pc, e.target, curTick());
-        for (auto &entry:sit) invalidate(entry,"loop_switch");
+    const auto backward = loop.backwardBranches;
+    const auto filtered = loop.filteredBranches;
+    const auto nested = loop.nestedBranches;
+    const auto switched = loop.nestedSwitches;
+    const auto unfiltered = loop.unfilteredBranches;
+    bool changed = loop.branch(e.pc,e.target,e.taken,e.tick);
+    if (targetTraceInterval && loop.filteredBranches != filtered &&
+        loop.filteredBranches % targetTraceInterval == 0)
+        inform("T2_FILTER_SAMPLE tick=%llu branch_pc=%#x target=%#x loop_pc=%#x",
+               curTick(), e.pc, e.target, loop.pc);
+    t2Stats.backwardBranches += loop.backwardBranches - backward;
+    t2Stats.filteredBranches += loop.filteredBranches - filtered;
+    t2Stats.nestedBranches += loop.nestedBranches - nested;
+    t2Stats.nestedSwitches += loop.nestedSwitches - switched;
+    t2Stats.unfilteredBranches += loop.unfilteredBranches - unfiltered;
+    if (changed) {
+        if (loop.recognized()) {
+            if (targetTraceInterval && (loop.generation - 1) % targetTraceInterval == 0)
+                inform("T2_LOOP_SAMPLE tick=%llu pc=%#x target=%#x period=%llu recovered=%d",
+                       e.tick, loop.pc, loop.target, loop.loopPeriod(),
+                       loop.unfilteredBranches != unfiltered);
+            ++t2Stats.loopSwitches;
+            if (trace) inform("T2_LOOP pc=%#x target=%#x tick=%llu", e.pc, e.target, curTick());
+        } else {
+            ++t2Stats.loopExits;
+            if (trace) inform("T2_LOOP_EXIT pc=%#x tick=%llu", e.pc, curTick());
+        }
+        if (retainLoopTraining) {
+            ++workGeneration;
+            for (auto &entry : sit) {
+                if (!entry.valid) continue;
+                cancelPointerStream(pointerStream(entry));
+                entry.context.reset();
+            }
+        } else {
+            for (auto &entry:sit) invalidate(entry,"loop_switch");
+        }
         if (catchup.scheduled()) deschedule(catchup);
     }
 }

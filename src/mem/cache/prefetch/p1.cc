@@ -14,7 +14,12 @@ P1Prefetcher::Stats::Stats(statistics::Group *p) : statistics::Group(p, "p1"),
     ADD_STAT(demandValues, statistics::units::Count::get(), "Retired producer values"),
     ADD_STAT(residentValues, statistics::units::Count::get(), "Resident producer array reads"),
     ADD_STAT(deferredValues, statistics::units::Count::get(), "Producer reads waiting for fill"),
-    ADD_STAT(pendingValues, statistics::units::Count::get(), "Subscriptions to an existing L1 MSHR") {}
+    ADD_STAT(pendingValues, statistics::units::Count::get(), "Subscriptions to an existing L1 MSHR"),
+    ADD_STAT(resets, statistics::units::Count::get(), "P1 state reset events"),
+    ADD_STAT(dependentLoads, statistics::units::Count::get(), "Loads with active producer provenance"),
+    ADD_STAT(dependentWithCapability, statistics::units::Count::get(), "Dependent loads with a submission capability"),
+    ADD_STAT(unrepresentableDelta, statistics::units::Count::get(), "Dependent loads with unrepresentable offset"),
+    ADD_STAT(streamCancellations, statistics::units::Count::get(), "Active producer streams canceled") {}
 P1Prefetcher::P1Prefetcher(const P1PrefetcherParams &p)
     : TPCComponent(p), threshold(p.consistent_observations),
       streamLimit(p.stream_entries), pendingLimit(p.pending_values),
@@ -46,6 +51,8 @@ void P1Prefetcher::clearRelation(Relation &r) {
     if (valid) updateClassification(dependent);
 }
 void P1Prefetcher::cancel(const PointerStream &s) {
+    if (std::find(streams.begin(), streams.end(), s) != streams.end())
+        ++p1Stats.streamCancellations;
     streams.erase(std::remove(streams.begin(), streams.end(), s), streams.end());
     for (auto &r : registers) if (r && r->stream == s) r.reset();
     for (auto &r : relations) if (r.valid && r.stream == s) clearRelation(r);
@@ -107,6 +114,7 @@ void P1Prefetcher::onRetiredOperation(const RetiredOperation &e,
     const auto producer = retiringProducer;
     retiringProducer.reset();
     if (e.reset) {
+        ++p1Stats.resets;
         for (auto &r : registers) r.reset();
         streams.clear();
         for (auto &r : relations) clearRelation(r);
@@ -125,7 +133,9 @@ void P1Prefetcher::onRetiredOperation(const RetiredOperation &e,
         currentContext = e.context;
     }
     auto dep = dependency(e.load ? e.addressSources : e.sources);
+    if (e.load && dep) ++p1Stats.dependentLoads;
     if (e.load && capability && dep && active(dep->stream)) {
+        ++p1Stats.dependentWithCapability;
         int64_t delta;
         if (pointerDelta(e.address, dep->value, delta)) {
             auto it = std::find_if(relations.begin(), relations.end(), [&](const auto &r) {
@@ -159,6 +169,8 @@ void P1Prefetcher::onRetiredOperation(const RetiredOperation &e,
                     dep->stream.pc, e.pc, e.sequence, dep->sequence, delta,
                     it->confidence.samples, curTick());
             }
+        } else {
+            ++p1Stats.unrepresentableDelta;
         }
     }
     std::optional<Token> output;
@@ -182,6 +194,12 @@ void P1Prefetcher::onRetiredOperation(const RetiredOperation &e,
     for (auto reg : e.destinations)
         if (reg < registers.size()) registers[reg] = output;
     process();
+}
+void P1Prefetcher::onCPUSquash(InstSeqNum) {
+    // Asynchronous values can originate from speculative T2 work.
+    p1Stats.canceled += pending.size();
+    pending.clear();
+    retiringProducer.reset();
 }
 void P1Prefetcher::queue(size_t slot, Addr physical, bool secure,
                          bool returned, Addr value, Tick ready) {

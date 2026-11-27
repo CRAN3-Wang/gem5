@@ -16,7 +16,7 @@ class T2Prefetcher : public TPCComponent {
     struct Pending {
         InstructionSource instruction;
         ContextID context = 0;
-        Addr pc = 0, ras = 0, address = 0;
+        Addr pc = 0, ras = 0, address = 0, loopPC = 0;
         unsigned width = 0, microPC = 0;
         bool rasValid = false, cacheSeen = false;
         Tick cacheTick = 0;
@@ -27,6 +27,7 @@ class T2Prefetcher : public TPCComponent {
         bool valid = false, pointer = false, lastPrefValid = false;
         bool pointerEligible = true;
         uint64_t id = 0, lastUse = 0, loopGeneration = 0;
+        Addr loopPC = 0;
         Pending key;
         T2DeltaRun run;
         Addr current = 0, desired = 0, lastPref = 0;
@@ -37,15 +38,16 @@ class T2Prefetcher : public TPCComponent {
     System *system;
     unsigned outstandingTranslations = 0;
     uint64_t workGeneration = 0;
-    const unsigned confirm, reject, provisional, maxDistance, maxPending;
+    const unsigned confirm, reject, provisional, maxDistance, maxPending, targetTraceInterval;
     const unsigned provisionalPerCycle, provisionalQueueLimit;
-    const bool trace, serviceLatency;
-    const Tick margin;
+    const bool trace, serviceLatency, retainLoopTraining;
+    const Tick margin, periodCap;
     T2Loop loop;
     T2Mean latency;
     std::vector<Entry> sit;
     std::map<DynamicKey, Pending> pending;
     uint64_t nextID = 0, useSequence = 0;
+    uint64_t targetTraceCount = 0;
     unsigned cursor = 0, provisionalUsed = 0;
     Tick provisionalTick = MaxTick;
     EventFunctionWrapper catchup;
@@ -53,9 +55,15 @@ class T2Prefetcher : public TPCComponent {
     struct Stats : statistics::Group {
         statistics::Scalar cpuLoads, primaryActivations, samples, confirmed, rejected,
             provisionalRequests, candidates, transported, invalidated, evicted,
-            replayAttempts, pendingFull, latencySamples, branches, loopSwitches,
+            replayAttempts, pendingFull, latencySamples, branches, loopSwitches, loopExits,
             arithmeticDrops, unboundLoads, serviceSamples, producerTranslations,
-            producerTranslationDrops, producerTranslationFaults;
+            producerTranslationDrops, producerTranslationFaults,
+            invalidLoop, invalidReplay, invalidInstruction, invalidOther,
+            invalidObserving, invalidStrided, distanceAtLimit, loopTrainingRestored,
+            targetUpdates, distanceOne, distanceTwo, distanceThreePlus,
+            distanceSum, loopPeriodTicksSum, latencyTicksSum, zeroLoopPeriod,
+            periodCoversLatencyAndMargin, periodCapped, backwardBranches,
+            filteredBranches, nestedBranches, nestedSwitches, unfilteredBranches;
         explicit Stats(statistics::Group *);
     } t2Stats;
     Entry *find(const Pending &);

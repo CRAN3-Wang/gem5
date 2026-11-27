@@ -1,6 +1,7 @@
 #include "mem/cache/prefetch/tpc_cpu_adapter.hh"
 #include <functional>
 #include <type_traits>
+#include "arch/x86/pcstate.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/lsq.hh"
@@ -48,11 +49,13 @@ void TPCCPUAdapter::load(const o3::DynInstPtr &i) {
 }
 void TPCCPUAdapter::commit(const o3::DynInstPtr &i) {
     if (i->isControl() && i->isDirectCtrl() && !i->isCall() && !i->isReturn()) {
-        auto target=i->branchTarget();
+        const auto &pc = i->pcState().as<X86ISA::PCState>();
         CPUBranchEvent e;
         e.context=i->contextId(); e.sequence=i->seqNum; e.tick=curTick();
-        e.pc=i->pcState().instAddr(); e.target=target->instAddr();
-        e.taken=i->pcState().branching(); controller->cpuBranch(e);
+        e.pc = pc.instAddr();
+        e.target = pc.npc();
+        e.taken = e.target != e.pc + pc.size();
+        controller->cpuBranch(e);
     }
     controller->cpuRetire({i->contextId(),i->seqNum});
     // Older fetches that never reached the ROB can no longer retire.

@@ -14,9 +14,10 @@ C1Prefetcher::Stats::Stats(statistics::Group *parent)
       ADD_STAT(trainedDense, statistics::units::Count::get(), "Dense classifications"),
       ADD_STAT(trainedNonDense, statistics::units::Count::get(), "Non-dense classifications"),
       ADD_STAT(invalidatedTraining, statistics::units::Count::get(), "Training canceled by I-cache invalidation"),
-      ADD_STAT(regionPredictions, statistics::units::Count::get(), "Whole-region prediction calls") {}
+      ADD_STAT(regionPredictions, statistics::units::Count::get(), "Whole-region prediction calls"),
+      ADD_STAT(filteredL1Resident, statistics::units::Count::get(), "Candidates filtered as L1D resident") {}
 C1Prefetcher::C1Prefetcher(const C1PrefetcherParams &p)
-    : TPCComponent(p), trace(p.trace), regionLines(p.region_lines),
+    : TPCComponent(p), trace(p.trace), filterL1Resident(p.filter_l1_resident), regionLines(p.region_lines),
       tables(p.im_entries, p.rm_entries, p.region_lines, p.dense_lines, p.training_regions), c1Stats(this)
 {
     fatal_if(source() != 3 || !regionLines || regionLines > 64 ||
@@ -64,7 +65,12 @@ void C1Prefetcher::onPredict(const AccessEvent &e, const SubmissionContext &cont
     std::vector<Candidate> candidates;
     for (unsigned k = 0; k < regionLines; ++k) {
         Addr address = start + k * block;
-        if (address != (e.address & ~(Addr(block) - 1))) candidates.push_back({address, 2});
+        if (address == (e.address & ~(Addr(block) - 1))) continue;
+        if (filterL1Resident && cacheView(1).contains(address, e.secure)) {
+            ++c1Stats.filteredL1Resident;
+            continue;
+        }
+        candidates.push_back({address, 2});
     }
     if (trace) {
         for (const auto &candidate : candidates)
